@@ -30,13 +30,13 @@ def proofGlobs (roots : Array String × Array String) : Array Glob :=
 -- Mathlib backs the proof libraries and the ladder's arithmetic rungs; its
 -- release tag is what pins the Lean toolchain (keep lean-toolchain in step).
 require mathlib from git
-  "https://github.com/leanprover-community/mathlib4.git" @ "v4.34.0"
+  "https://github.com/leanprover-community/mathlib4.git" @ "v4.35.0"
 
 -- lean-smt provides the ladder's final `smt` rung (cvc5 + kernel-checked
--- reconstruction). Pinned to the upstream main commit for Lean v4.34.0.
+-- reconstruction). Pinned to the upstream main commit for Lean v4.35.0.
 require smt from git
   "https://github.com/ufmg-smite/lean-smt.git" @
-  "2956f2966ff443b27a86fe2a4fb82dc56efafc51"
+  "8e85c2e25b0f2b67aa0afc8f8896a1f28069accd"
 
 package vermilion where
   preferReleaseBuild := true
