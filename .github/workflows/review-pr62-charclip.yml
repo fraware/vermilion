@@ -1,0 +1,116 @@
+name: PR 62 exact-head character clipping review
+
+on:
+  push:
+    branches:
+      - review/pr62-charclip-exact-head
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  kernel:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Assert reviewed source identity
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = 6cc4da9235b388070da6ee410d63c2c796bb429a
+          test "$(git show HEAD^:lean-toolchain)" = leanprover/lean4:v4.35.0
+          git diff --exit-code HEAD^ HEAD -- lean lakefile.lean lake-manifest.json lean-toolchain
+          git rev-parse HEAD HEAD^
+          cat lean-toolchain
+      - name: Install pinned Lean prerequisites
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y zstd curl git clang lld libgmp-dev
+          if ! command -v elan >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+          fi
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: Build actual PR prelude
+        shell: bash
+        run: |
+          set -euo pipefail
+          lean --version
+          lake exe cache get
+          lake build Vermilion.Prelude
+      - name: Kernel-check the unintended equality
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > Pr62CharClipReview.lean <<'LEAN'
+          import Vermilion.Prelude
+
+          set_option warningAsError true
+
+          namespace Pr62Review
+
+          open Vermilion
+
+          /-- The actual PR definition collapses every pair of non-scalar inputs. -/
+          theorem invalid_clip_eq {a b : Int}
+              (ha : ¬ isUnicodeScalar a) (hb : ¬ isUnicodeScalar b) :
+              charClip a = charClip b := by
+            have hp :
+                (fun y : Int => isUnicodeScalar y ∧ (isUnicodeScalar a → y = a)) =
+                (fun y : Int => isUnicodeScalar y ∧ (isUnicodeScalar b → y = b)) := by
+              funext y
+              apply propext
+              constructor
+              · intro h
+                exact ⟨h.1, fun hs => (hb hs).elim⟩
+              · intro h
+                exact ⟨h.1, fun hs => (ha hs).elim⟩
+            unfold charClip
+            exact congrArg (fun p : Int → Prop => chooseSpec p) hp
+
+          theorem surrogate_clips_equal : charClip 0xD800 = charClip 0xD801 := by
+            apply invalid_clip_eq
+            · unfold isUnicodeScalar
+              decide
+            · unfold isUnicodeScalar
+              decide
+
+          /-- A distinct admissible interpretation of the two Verus axioms. -/
+          def alternative (x : Int) : Int :=
+            if (0 ≤ x ∧ x ≤ 0xD7FF) ∨ (0xE000 ≤ x ∧ x ≤ 0x10FFFF)
+            then x
+            else if x = 0xD800 then 65 else 66
+
+          theorem alternative_spec (x : Int) :
+              isUnicodeScalar (alternative x) ∧
+              (isUnicodeScalar x → alternative x = x) := by
+            unfold alternative isUnicodeScalar
+            split
+            · rename_i h
+              exact ⟨h, fun _ => rfl⟩
+            · rename_i h
+              constructor
+              · split <;> decide
+              · intro hx
+                exact (h hx).elim
+
+          theorem alternative_distinguishes :
+              alternative 0xD800 ≠ alternative 0xD801 := by decide
+
+          #print axioms invalid_clip_eq
+          #print axioms surrogate_clips_equal
+          #print axioms alternative_spec
+          #print axioms alternative_distinguishes
+
+          end Pr62Review
+          LEAN
+          lake env lean Pr62CharClipReview.lean 2>&1 | tee pr62-kernel.log
+          if grep -E 'sorryAx|declaration uses .sorry.' pr62-kernel.log; then
+            exit 1
+          fi
+          echo PR62_EXACT_PRELUDE_KERNEL_WITNESS_CHECKED
