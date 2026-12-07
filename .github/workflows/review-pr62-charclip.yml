@@ -17,14 +17,15 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
+          fetch-depth: 0
       - name: Assert reviewed source identity
         shell: bash
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD^)" = 6cc4da9235b388070da6ee410d63c2c796bb429a
-          test "$(git show HEAD^:lean-toolchain)" = leanprover/lean4:v4.35.0
-          git diff --exit-code HEAD^ HEAD -- lean lakefile.lean lake-manifest.json lean-toolchain
-          git rev-parse HEAD HEAD^
+          git merge-base --is-ancestor 6cc4da9235b388070da6ee410d63c2c796bb429a HEAD
+          test "$(git show 6cc4da9235b388070da6ee410d63c2c796bb429a:lean-toolchain)" = leanprover/lean4:v4.35.0
+          git diff --exit-code 6cc4da9235b388070da6ee410d63c2c796bb429a HEAD -- lean lakefile.lean lake-manifest.json lean-toolchain
+          git rev-parse HEAD 6cc4da9235b388070da6ee410d63c2c796bb429a
           cat lean-toolchain
       - name: Install pinned Lean prerequisites
         shell: bash
