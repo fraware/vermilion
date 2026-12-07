@@ -224,8 +224,18 @@ jobs:
                       lo = classify_lean(check.returncode, check.stdout, check.stderr)
                       if lo.status != expected:
                           raise RuntimeError(f"{mode}/{label}: automation={lo}")
-                      generated = root / records[0]["lean_file"]
-                      twin = Path(str(generated).replace("/generated/", "/proofs/", 1))
+                      # Per-function manifests carry an obligation-local path;
+                      # per-file manifests carry a module-wide path instead.
+                      unit_path = records[0].get("lean_file") if mode == "per-function" else data.get("lean_file")
+                      if data.get("mode") != mode or not isinstance(unit_path, str) or not unit_path:
+                          raise RuntimeError(f"{mode}/{label}: malformed manifest path")
+                      generated = root / unit_path
+                      generated_relative = generated.relative_to(work / "generated")
+                      if not generated.is_file():
+                          raise RuntimeError(f"{mode}/{label}: generated module absent")
+                      twin = work / "proofs" / generated_relative
+                      if not twin.is_file():
+                          raise RuntimeError(f"{mode}/{label}: proof twin absent")
                       before = twin.read_text()
                       shutil.copy2(manifest, out / "manifest.json")
                       shutil.copy2(generated, out / "generated.lean")
@@ -268,8 +278,14 @@ jobs:
                                    out, "manual")
                       status_path = root / ".vermilion" / (stem + "-run.json")
                       status = json.loads(status_path.read_text()) if status_path.exists() else {}
-                      if negative and manual.returncode == 0:
-                          raise RuntimeError(f"{mode}: false claim accepted through manual path")
+                      if negative:
+                          manual_diagnostic = manual.stdout + manual.stderr
+                          if (manual.returncode != 1 or "twin check failed" not in manual_diagnostic.lower()
+                                  or "type mismatch" not in manual_diagnostic.lower()
+                                  or "chooseSpec" not in manual_diagnostic or "charClip" not in manual_diagnostic):
+                              raise RuntimeError(f"{mode}: manual rejection not established at twin kernel:\n{manual_diagnostic}")
+                          if replacement not in twin.read_text():
+                              raise RuntimeError(f"{mode}: former proof was not retained for kernel rejection")
                       if not negative and (manual.returncode or status.get("phase") != "lean"
                                            or status.get("exit") != 0 or replacement not in twin.read_text()):
                           raise RuntimeError(f"{mode}: valid manual proof not retained and accepted")
