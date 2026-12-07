@@ -1,0 +1,298 @@
+name: PR 62 isolated correction qualification
+
+on:
+  push:
+    branches:
+      - review/pr62-charclip-exact-head
+    paths:
+      - '.github/workflows/review-pr62-candidate.yml'
+      - 'scripts/review_pr62_candidate.py'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  differential:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Assert exact PR implementation
+        run: |
+          set -euo pipefail
+          git merge-base --is-ancestor 6cc4da9235b388070da6ee410d63c2c796bb429a HEAD
+          git diff --exit-code 6cc4da9235b388070da6ee410d63c2c796bb429a HEAD -- . ':(exclude).github/workflows/review-pr62-charclip.yml' ':(exclude).github/workflows/review-pr62-differential.yml' ':(exclude).github/workflows/review-pr62-candidate.yml' ':(exclude)scripts/review_pr62_candidate.py'
+          test "$(cat lean-toolchain)" = leanprover/lean4:v4.35.0
+          git rev-parse HEAD 6cc4da9235b388070da6ee410d63c2c796bb429a
+      - name: Install native dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y clang lld libc++-dev libc++abi-dev libgmp-dev cmake ninja-build pkg-config libssl-dev curl unzip zstd git
+          if ! command -v elan >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+          fi
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: Apply isolated candidate
+        run: |
+          set -euo pipefail
+          mkdir -p .vermilion/pr62-candidate
+          python3 scripts/review_pr62_candidate.py
+          git diff --check
+          git diff -- lean docs/trust.md > .vermilion/pr62-candidate/candidate.patch
+          git diff --stat
+      - name: Build candidate native toolchain
+        run: |
+          set -euo pipefail
+          lean --version
+          ./scripts/build.sh
+          lake build vrml_gen Vermilion
+      - name: Kernel and structural qualification
+        run: |
+          set -euo pipefail
+          cat > Pr62CandidateReview.lean <<'LEAN'
+          import Vermilion.Prelude
+          import Vermilion.Ir.Render
+          set_option warningAsError true
+          open Vermilion Vermilion.Ir
+
+          #print axioms charClip_spec
+          #print axioms charClipWith_complete
+          #print axioms charClip_range
+          #print axioms charClip_eq_of_range
+
+          example : Decidable (isUnicodeScalar 0xD800) := inferInstance
+
+          private def f : FunctionId := { crateName := "review", modules := #[], name := "f" }
+          private def selfCall (n : String) : Expr := .apply f #[] #[.var n]
+          #guard (Expr.binary .and .tt (selfCall "_h")).renderBody f.qualified ==
+            "(if _h_1 : True then review.f _h else False)"
+          #guard (Expr.binary .and .tt (selfCall "payload")).renderBody f.qualified ==
+            "(if _h : True then review.f payload else False)"
+          #guard (Expr.binary .and (.binary .eq (.var "_h_1") (.int 0)) (selfCall "_h")).renderBody f.qualified ==
+            "(if _h_2 : (_h_1 = 0) then review.f _h else False)"
+          #guard (Expr.ite .tt (selfCall "_h") (.var "_h_1")).renderBody f.qualified ==
+            "(if _h_2 : True then review.f _h else _h_1)"
+          LEAN
+          lake env lean Pr62CandidateReview.lean 2>&1 | tee .vermilion/pr62-candidate/kernel.log
+          if grep -E 'sorryAx|declaration uses .sorry.' .vermilion/pr62-candidate/kernel.log; then exit 1; fi
+          lake env lean tests/render_hygiene.lean
+      - name: Run isolated source and generated-VC regressions
+        run: |
+          set -euo pipefail
+          repository="$PWD"
+          source scripts/verus_env.sh
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          import re
+          import shutil
+          import subprocess
+          import sys
+          
+          ROOT = Path.cwd()
+          EVIDENCE = ROOT / ".vermilion" / "pr62-review-evidence"
+          EVIDENCE.mkdir(parents=True, exist_ok=True)
+          sys.path.insert(0, str(ROOT / "scripts"))
+          from differential_outcomes import classify_verus, classify_lean
+          
+          CASES = {
+              "review62_clip_distinct_wrong": ("rejected", """
+          pub proof fn clip_distinct_wrong()
+              ensures ((0xD800int as char) as int) == ((0xD801int as char) as int),
+          {}
+          """),
+              "review62_clip_valid_ok": ("verified", """
+          pub proof fn clip_valid_ok()
+              ensures ((65int as char) as int) == 65,
+          {}
+          """),
+              "review62_clip_constant_wrong": ("rejected", """
+          pub proof fn clip_constant_wrong()
+              ensures ((0xD800int as char) as int) == 0,
+          {}
+          """),
+              "review62_clip_range_ok": ("verified", """
+          pub proof fn clip_range_ok(x: int)
+              ensures
+                  (0 <= ((x as char) as int) && ((x as char) as int) <= 0xD7FF)
+                  || (0xE000 <= ((x as char) as int) && ((x as char) as int) <= 0x10FFFF),
+          {}
+          """),
+              "review62_guard_binder": ("verified", """
+          pub open spec fn guarded(_h: int, n: nat) -> bool
+              decreases n,
+          {
+              n == 0 || (n > 0 && _h == 0 && guarded(_h, (n - 1) as nat))
+          }
+          pub proof fn guard_base()
+              ensures guarded(0, 0),
+          {}
+          """),
+              "review62_guard_control": ("verified", """
+          pub open spec fn guarded(payload: int, n: nat) -> bool
+              decreases n,
+          {
+              n == 0 || (n > 0 && payload == 0 && guarded(payload, (n - 1) as nat))
+          }
+          pub proof fn guard_base()
+              ensures guarded(0, 0),
+          {}
+          """),
+              "review62_negative_measure_wrong": ("rejected", """
+          pub open spec fn s_last(lo: int, hi: int) -> int
+              decreases hi - lo,
+          {
+              if lo >= hi { hi } else { s_last(lo + 1, hi) }
+          }
+          pub proof fn wrong()
+              ensures s_last(5, 3) == 0,
+          {
+              reveal_with_fuel(s_last, 2);
+          }
+          """),
+              "review62_negative_measure_ok": ("verified", """
+          pub open spec fn s_last(lo: int, hi: int) -> int
+              decreases hi - lo,
+          {
+              if lo >= hi { hi } else { s_last(lo + 1, hi) }
+          }
+          pub proof fn correct()
+              ensures s_last(5, 3) == 3,
+          {
+              reveal_with_fuel(s_last, 2);
+          }
+          """),
+              "review62_char_recursion": ("verified", """
+          pub open spec fn recurse(c: char, n: nat) -> int
+              decreases n,
+          {
+              if n == 0 { c as int } else { recurse(c, (n - 1) as nat) }
+          }
+          pub proof fn base(c: char)
+              ensures recurse(c, 0) == c as int,
+          {}
+          """),
+          }
+          
+          def run(args, outdir, stage, env=None):
+              try:
+                  p = subprocess.run([str(x) for x in args], cwd=ROOT, env=env,
+                                     text=True, encoding="utf-8", errors="replace",
+                                     capture_output=True, timeout=180)
+                  rc, stdout, stderr = p.returncode, p.stdout, p.stderr
+              except subprocess.TimeoutExpired as exc:
+                  rc = 124
+                  stdout = exc.stdout or ""
+                  stderr = exc.stderr or ""
+                  if isinstance(stdout, bytes):
+                      stdout = stdout.decode("utf-8", "replace")
+                  if isinstance(stderr, bytes):
+                      stderr = stderr.decode("utf-8", "replace")
+                  stderr += "\nREVIEW_SUBPROCESS_TIMEOUT\n"
+              (outdir / (stage + ".stdout")).write_text(stdout)
+              (outdir / (stage + ".stderr")).write_text(stderr)
+              (outdir / (stage + ".exit")).write_text(str(rc) + "\n")
+              return rc, stdout, stderr
+          
+          checkout = (ROOT / ".verus-checkout").resolve()
+          verus = checkout / "source/target-verus/release/rust_verify"
+          direct = ROOT / "crates/vermilion_direct/target/release/vermilion_direct"
+          generator = ROOT / ".lake/build/bin/vrml_gen"
+          checker = ROOT / "target/debug/vrml_check"
+          env = os.environ.copy()
+          results = []
+          for stem, (expected, body) in CASES.items():
+              source = ROOT / "tests/differential" / (stem + ".rs")
+              if source.exists():
+                  raise RuntimeError(f"Refusing to overwrite {source}")
+              source.write_text("// expect: " + ("pass" if expected == "verified" else "fail")
+                                + "\nuse vstd::prelude::*;\nverus! {\n" + body + "\n}\n")
+              relative = source.relative_to(ROOT)
+              generated = ROOT / "tests/differential/generated"
+              for mode in ("per-function", "per-file"):
+                  outdir = EVIDENCE / stem / mode
+                  outdir.mkdir(parents=True, exist_ok=False)
+                  shutil.copy2(source, outdir / source.name)
+                  export = outdir / "source.vir.bin"
+                  ir = outdir / "source.ir.sexp"
+                  row = {"case": stem, "mode": mode, "expected": expected}
+                  try:
+                      manifest = generated / (stem + ".json")
+                      manifest.unlink(missing_ok=True)
+                      (generated / (stem + ".lean")).unlink(missing_ok=True)
+                      shutil.rmtree(generated / stem, ignore_errors=True)
+                      # Independent source oracle: never use its failed-verification
+                      # export as the input to the ordinary no-verify front end.
+                      oracle = run([verus, relative, "--crate-type=lib"], outdir, "oracle", env)
+                      vo = classify_verus(*oracle)
+                      row["verus"] = vo.status
+                      row["verus_detail"] = vo.reason
+                      fe = run([verus, relative, "--crate-type=lib", "--no-verify"],
+                               outdir, "frontend", env | {"VERUS_VIR_EXPORT": str(export)})
+                      if fe[0] != 0 or not export.is_file():
+                          raise RuntimeError("front end failed or export absent")
+                      if run([direct, export, "--out", ir], outdir, "lower")[0] != 0:
+                          raise RuntimeError("lowering failed")
+                      if run([generator, "--mode", mode, ir], outdir, "generate")[0] != 0:
+                          raise RuntimeError("generation failed")
+                      data = json.loads(manifest.read_text())
+                      obligations = data.get("obligations", [])
+                      if not obligations or data.get("refused"):
+                          raise RuntimeError("missing obligation inventory or refusal")
+                      row["obligations"] = len(obligations)
+                      row["obligation_inventory"] = obligations
+                      shutil.copy2(manifest, outdir / "manifest.json")
+                      if (generated / stem).is_dir():
+                          shutil.copytree(generated / stem, outdir / "generated")
+                      if (generated / (stem + ".lean")).is_file():
+                          shutil.copy2(generated / (stem + ".lean"), outdir / "generated.lean")
+                      check = run([checker, manifest], outdir, "checker")
+                      lo = classify_lean(*check)
+                      row["lean"] = lo.status
+                      row["lean_detail"] = lo.reason
+                      row["agreement"] = vo.status == lo.status == expected
+                      row["false_acceptance"] = vo.status == "rejected" and lo.status == "verified"
+                  except (OSError, ValueError, RuntimeError, KeyError) as exc:
+                      row["lean"] = "infrastructure"
+                      row["detail"] = str(exc)
+                      row["agreement"] = False
+                  finally:
+                      results.append(row)
+                      print(json.dumps(row, sort_keys=True), flush=True)
+                      (EVIDENCE / "results.json").write_text(json.dumps(results, indent=2) + "\n")
+          # A red gate is evidence only in conjunction with per-case classified records.
+          if len(results) != 2 * len(CASES):
+              raise SystemExit("incomplete case inventory")
+          controls = {"review62_negative_measure_wrong", "review62_negative_measure_ok"}
+          if not all(r["agreement"] for r in results if r["case"] not in controls):
+              raise SystemExit(1)
+          
+          PY
+      - name: Qualify original differential corpus in both modes
+        run: |
+          set -euo pipefail
+          rm -f tests/differential/review62_*.rs
+          for mode in per-function per-file; do
+            rm -f .vermilion/differential-cache.json
+            python3 scripts/run_differential.py --emit-mode "$mode"
+            python3 scripts/differential_soundness.py docs/reports/generated/differential-m1-results.md tests/differential
+            cp docs/reports/generated/differential-m1-results.md ".vermilion/pr62-candidate/$mode-report.md"
+          done
+      - name: Preserve complete review evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: pr62-candidate-evidence
+          path: |
+            .vermilion/pr62-review-evidence/
+            .vermilion/pr62-candidate/
+          include-hidden-files: true
+          if-no-files-found: warn
+          retention-days: 14
