@@ -25,7 +25,7 @@ jobs:
         run: |
           set -euo pipefail
           git merge-base --is-ancestor 6cc4da9235b388070da6ee410d63c2c796bb429a HEAD
-          git diff --exit-code 6cc4da9235b388070da6ee410d63c2c796bb429a HEAD -- . ':(exclude).github/workflows/review-pr62-charclip.yml' ':(exclude).github/workflows/review-pr62-differential.yml' ':(exclude).github/workflows/review-pr62-candidate.yml' ':(exclude)scripts/review_pr62_candidate.py' ':(exclude).github/workflows/review-pr62-termination.yml'
+          git diff --exit-code 6cc4da9235b388070da6ee410d63c2c796bb429a HEAD -- . ':(exclude).github/workflows/review-pr62-charclip.yml' ':(exclude).github/workflows/review-pr62-differential.yml' ':(exclude).github/workflows/review-pr62-candidate.yml' ':(exclude)scripts/review_pr62_candidate.py' ':(exclude).github/workflows/review-pr62-termination.yml' ':(exclude).github/workflows/review-pr62-interactive.yml'
           test "$(cat lean-toolchain)" = leanprover/lean4:v4.35.0
           git rev-parse HEAD 6cc4da9235b388070da6ee410d63c2c796bb429a
       - name: Install native dependencies
