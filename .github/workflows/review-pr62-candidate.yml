@@ -91,6 +91,10 @@ jobs:
           s = s.replace("      -- A \x60nat\x60 parameter that is itself a measure contributes the same\n      -- fact twice (\x600 ≤ (e)\x60 / \x60(0 ≤ e)\x60); dedupe up to parentheses so\n      -- the guard stays readable.", "      -- Dedupe parameter range facts up to parentheses.")
           p.write_text(s)
           edit(str(p), '      fun measure => s!"({measure.renderAtom}).toNat"', '      fun measure => s!"(Vermilion.SourceMeasure.mk {measure.renderAtom})"')
+          # termination_by takes one term. Multiple measures must form a tuple.
+          edit(str(p), '    out := out ++ s!"termination_by {String.intercalate \\", \\" measures}\\n"',
+               '    let measureTerm := if measures.length == 1 then measures.head! else "(" ++ String.intercalate ", " measures ++ ")"\n'
+               '    out := out ++ s!"termination_by {measureTerm}\\n"')
           edit(str(p), '      "decreasing_by all_goals first | omega | (simp_all; omega) | ' + "\\\n",
                '      "decreasing_by all_goals decreasing_with first | (simp_all [Vermilion.SourceMeasure.rel]; omega) | ' + "\\\n")
           edit(str(p), '(simp_all; exact ⟨Int.emod_lt_of_pos _ (by omega), by omega⟩) | ',
@@ -348,6 +352,8 @@ jobs:
                           shutil.copy2(generated / (stem + ".lean"), outdir / "generated.lean")
                       check = run([checker, manifest], outdir, "checker")
                       lo = classify_lean(*check)
+                      if "error outside any obligation" in check[2].lower():
+                          raise RuntimeError("Lean elaboration error outside an obligation")
                       row["lean"] = lo.status
                       row["lean_detail"] = lo.reason
                       row["agreement"] = vo.status == lo.status == expected
@@ -359,6 +365,9 @@ jobs:
                   finally:
                       results.append(row)
                       print(json.dumps(row, sort_keys=True), flush=True)
+                      if not row.get("agreement", False):
+                          for log in sorted(outdir.glob("*.stderr")):
+                              print(f"Diagnostic {stem}/{mode}/{log.name}:\n{log.read_text()[-12000:]}", flush=True)
                       (EVIDENCE / "results.json").write_text(json.dumps(results, indent=2) + "\n")
           # A red gate is evidence only in conjunction with per-case classified records.
           if len(results) != 2 * len(CASES):
