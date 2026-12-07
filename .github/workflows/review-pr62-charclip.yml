@@ -4,6 +4,8 @@ on:
   push:
     branches:
       - review/pr62-charclip-exact-head
+    paths:
+      - '.github/workflows/review-pr62-charclip.yml'
   workflow_dispatch:
 
 permissions:
@@ -24,7 +26,7 @@ jobs:
           set -euo pipefail
           git merge-base --is-ancestor 6cc4da9235b388070da6ee410d63c2c796bb429a HEAD
           test "$(git show 6cc4da9235b388070da6ee410d63c2c796bb429a:lean-toolchain)" = leanprover/lean4:v4.35.0
-          git diff --exit-code 6cc4da9235b388070da6ee410d63c2c796bb429a HEAD -- lean lakefile.lean lake-manifest.json lean-toolchain
+          git diff --exit-code 6cc4da9235b388070da6ee410d63c2c796bb429a HEAD -- . ':(exclude).github/workflows/review-pr62-charclip.yml' ':(exclude).github/workflows/review-pr62-differential.yml'
           git rev-parse HEAD 6cc4da9235b388070da6ee410d63c2c796bb429a
           cat lean-toolchain
       - name: Install pinned Lean prerequisites
@@ -102,6 +104,38 @@ jobs:
 
           theorem alternative_distinguishes :
               alternative 0xD800 ≠ alternative 0xD801 := by decide
+
+          /-- A parameterized interpretation preserves the two source axioms. -/
+          noncomputable def clipWith
+              (fallback : Int → {y : Int // isUnicodeScalar y}) (x : Int) : Int := by
+            classical
+            exact if isUnicodeScalar x then x else (fallback x).val
+
+          theorem clipWith_spec
+              (fallback : Int → {y : Int // isUnicodeScalar y}) (x : Int) :
+              isUnicodeScalar (clipWith fallback x) ∧
+              (isUnicodeScalar x → clipWith fallback x = x) := by
+            unfold clipWith
+            split
+            · rename_i h
+              exact ⟨h, fun _ => rfl⟩
+            · rename_i h
+              exact ⟨(fallback x).property, fun hx => (h hx).elim⟩
+
+          /-- Every function satisfying the source axioms is represented. -/
+          theorem clipWith_complete (C : Int → Int)
+              (hc : ∀ x, isUnicodeScalar (C x) ∧ (isUnicodeScalar x → C x = x)) :
+              ∃ fallback : Int → {y : Int // isUnicodeScalar y}, clipWith fallback = C := by
+            refine ⟨fun x => ⟨C x, (hc x).1⟩, ?_⟩
+            funext x
+            unfold clipWith
+            split
+            · rename_i h
+              exact ((hc x).2 h).symm
+            · rfl
+
+          #print axioms clipWith_spec
+          #print axioms clipWith_complete
 
           #print axioms invalid_clip_eq
           #print axioms surrogate_clips_equal
