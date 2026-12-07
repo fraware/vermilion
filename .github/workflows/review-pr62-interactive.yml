@@ -166,9 +166,17 @@ jobs:
             unfold Vermilion.charClip
             exact congrArg (fun p : Int → Prop => Vermilion.chooseSpec p) hp
           """
-          # Align every tactic at the same indentation as the original hole.
-          proof = "\n".join(line[2:] if i and line.startswith("  ") else line
-                            for i, line in enumerate(proof.splitlines())) + "\n"
+          # YAML removes its own indentation, leaving the tactic block
+          # already indented by two spaces. Preserve that indentation.
+          proof = proof.rstrip() + "\n"
+          top_level = [line for line in proof.splitlines()
+                       if line.strip() and len(line) - len(line.lstrip()) == 2]
+          if (len(top_level) != 6 or
+                  not top_level[0].startswith("  change ") or
+                  not top_level[-1].startswith("  exact ") or
+                  any(line.strip() and not line.startswith("  ")
+                      for line in proof.splitlines())):
+              raise RuntimeError("malformed interactive witness indentation")
 
           def run(args, directory, name):
               p = subprocess.run([str(x) for x in args], cwd=root, env=os.environ,
