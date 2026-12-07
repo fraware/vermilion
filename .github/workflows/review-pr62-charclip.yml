@@ -134,6 +134,57 @@ jobs:
               exact ((hc x).2 h).symm
             · rfl
 
+          /-- A raw fallback can be normalized without restricting the source model. -/
+          noncomputable def rawClip (raw : Int → Int) (x : Int) : Int := by
+            classical
+            exact if isUnicodeScalar x then x
+                  else if isUnicodeScalar (raw x) then raw x else 0
+
+          theorem rawClip_spec (raw : Int → Int) (x : Int) :
+              isUnicodeScalar (rawClip raw x) ∧
+              (isUnicodeScalar x → rawClip raw x = x) := by
+            unfold rawClip
+            split
+            · rename_i h
+              exact ⟨h, fun _ => rfl⟩
+            · rename_i h
+              constructor
+              · split
+                · rename_i hs
+                  exact hs
+                · unfold isUnicodeScalar
+                  decide
+              · intro hx
+                exact (h hx).elim
+
+          theorem rawClip_complete (C : Int → Int)
+              (hc : ∀ x, isUnicodeScalar (C x) ∧ (isUnicodeScalar x → C x = x)) :
+              rawClip C = C := by
+            funext x
+            unfold rawClip
+            split
+            · rename_i hx
+              exact ((hc x).2 hx).symm
+            · split
+              · rfl
+              · rename_i hn
+                exact (hn (hc x).1).elim
+
+          -- Match the prelude's existing opaque divZero convention.
+          opaque arbitraryFallback : Int → Int
+
+          noncomputable def proposedClip (x : Int) : Int :=
+            rawClip arbitraryFallback x
+
+          theorem proposedClip_spec (x : Int) :
+              isUnicodeScalar (proposedClip x) ∧
+              (isUnicodeScalar x → proposedClip x = x) :=
+            rawClip_spec arbitraryFallback x
+
+          #print axioms rawClip_spec
+          #print axioms rawClip_complete
+          #print axioms proposedClip_spec
+
           #print axioms clipWith_spec
           #print axioms clipWith_complete
 
@@ -149,3 +200,32 @@ jobs:
             exit 1
           fi
           echo PR62_EXACT_PRELUDE_KERNEL_WITNESS_CHECKED
+      - name: Reproduce synthetic guard binder collision structurally
+        shell: bash
+        run: |
+          set -euo pipefail
+          lake build vrml_gen
+          cat > Pr62GuardReview.lean <<'LEAN'
+          import Vermilion.Ir.Render
+
+          set_option warningAsError true
+
+          namespace Pr62GuardReview
+          open Vermilion.Ir
+
+          def fn : FunctionId := { crateName := "review", modules := #[], name := "f" }
+          def expr : Expr :=
+            .binary .and .tt (.apply fn #[] #[.var "_h"])
+
+          -- No IR-level binder exists for the hygiene pass to rename.
+          #guard expr.hygienic == expr
+          #guard expr.hygieneViolations.isEmpty
+          -- Nevertheless the printer inserts a binder shadowing the source variable.
+          #guard expr.renderBody fn.qualified == "(if _h : True then review.f _h else False)"
+          -- Existing name allocation suffices for this immediate collision.
+          #guard freshRendered "_h" (expr.names.map leanSegment) == "_h_1"
+
+          end Pr62GuardReview
+          LEAN
+          lake env lean Pr62GuardReview.lean
+          echo PR62_SYNTHETIC_GUARD_CAPTURE_WITNESS_CHECKED
