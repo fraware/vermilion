@@ -58,11 +58,9 @@ jobs:
             omega
 
           theorem SourceMeasure.wf : WellFounded SourceMeasure.rel := by
-            apply Subrelation.wf (r := SourceMeasure.rel)
-              (s := (measure (fun m : SourceMeasure => m.val.toNat)).rel)
-            · intro a b h
-              exact SourceMeasure.toNat_decreases h
-            · exact (measure (fun m : SourceMeasure => m.val.toNat)).wf
+            refine Subrelation.wf ?_ (measure (fun m : SourceMeasure => m.val.toNat)).wf
+            intro a b h
+            exact SourceMeasure.toNat_decreases h
 
           instance : WellFoundedRelation SourceMeasure :=
             ⟨SourceMeasure.rel, SourceMeasure.wf⟩
@@ -87,9 +85,9 @@ jobs:
 
           theorem positive_recursion : sLast 1 3 = 3 := by
             rw [sLast]
-            simp only [show ¬ (1 : Int) ≥ 3 by decide, if_false]
+            simp only [show ¬ (1 : Int) ≥ 3 by decide, ite_false]
             rw [sLast]
-            simp only [show ¬ (1 + 1 : Int) ≥ 3 by decide, if_false]
+            simp only [show ¬ (1 + 1 : Int) ≥ 3 by decide, ite_false]
             exact base_case _ _ (by decide)
 
           -- A clamped Nat measure alone accepts this transition; the stronger
