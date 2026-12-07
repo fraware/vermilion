@@ -25,7 +25,7 @@ jobs:
         run: |
           set -euo pipefail
           git merge-base --is-ancestor 6cc4da9235b388070da6ee410d63c2c796bb429a HEAD
-          git diff --exit-code 6cc4da9235b388070da6ee410d63c2c796bb429a HEAD -- . ':(exclude).github/workflows/review-pr62-charclip.yml' ':(exclude).github/workflows/review-pr62-differential.yml' ':(exclude).github/workflows/review-pr62-candidate.yml' ':(exclude)scripts/review_pr62_candidate.py'
+          git diff --exit-code 6cc4da9235b388070da6ee410d63c2c796bb429a HEAD -- . ':(exclude).github/workflows/review-pr62-charclip.yml' ':(exclude).github/workflows/review-pr62-differential.yml' ':(exclude).github/workflows/review-pr62-candidate.yml' ':(exclude)scripts/review_pr62_candidate.py' ':(exclude).github/workflows/review-pr62-termination.yml'
           test "$(cat lean-toolchain)" = leanprover/lean4:v4.35.0
           git rev-parse HEAD 6cc4da9235b388070da6ee410d63c2c796bb429a
       - name: Install native dependencies
@@ -43,6 +43,73 @@ jobs:
           set -euo pipefail
           mkdir -p .vermilion/pr62-candidate
           python3 scripts/review_pr62_candidate.py
+          python3 - <<'PY'
+          from pathlib import Path
+          
+          def edit(path, old, new):
+              p = Path(path)
+              s = p.read_text()
+              if s.count(old) != 1:
+                  raise RuntimeError(f"{path}: expected one patch anchor")
+              p.write_text(s.replace(old, new, 1))
+          
+          # The call-site relation was kernel-checked in run 47752973669.
+          edit("lean/Vermilion/Prelude.lean", "namespace Vermilion\n", """namespace Vermilion
+          
+          /-- Integer decrease at a recursive call: the new measure is nonnegative
+          and strictly smaller. A negative entry measure does not change a base case. -/
+          structure SourceMeasure where
+            val : Int
+          
+          def SourceMeasure.rel (new old : SourceMeasure) : Prop :=
+            0 ≤ new.val ∧ new.val < old.val
+          
+          theorem SourceMeasure.toNat_decreases {new old : SourceMeasure}
+              (h : SourceMeasure.rel new old) : new.val.toNat < old.val.toNat := by
+            unfold SourceMeasure.rel at h
+            omega
+          
+          theorem SourceMeasure.wf : WellFounded SourceMeasure.rel := by
+            refine Subrelation.wf ?_ (measure (fun m : SourceMeasure => m.val.toNat)).wf
+            intro a b h
+            exact SourceMeasure.toNat_decreases h
+          
+          instance : WellFoundedRelation SourceMeasure :=
+            ⟨SourceMeasure.rel, SourceMeasure.wf⟩
+          """)
+          p = Path("lean/Vermilion/Ir/Render.lean")
+          s = p.read_text()
+          a = s.index("  -- A recursive definition must terminate on ALL Int inputs")
+          b = s.index("      -- A \x60nat\x60 parameter", a)
+          s = s[:a] + """  -- Only the erased parameter types restrict the definition's domain.
+            -- A negative decreases measure on a well-typed base case is permitted.
+            -- The source decrease is re-established at recursive calls instead.
+            let body :=
+              if recursive && !specFn.paramRanges.isEmpty then
+                let facts := specFn.paramRanges.toList.map (fun fact => s!"({fact.renderTop})")
+          """ + s[b:]
+          s = s.replace("      -- A \x60nat\x60 parameter that is itself a measure contributes the same\n      -- fact twice (\x600 ≤ (e)\x60 / \x60(0 ≤ e)\x60); dedupe up to parentheses so\n      -- the guard stays readable.", "      -- Dedupe parameter range facts up to parentheses.")
+          p.write_text(s)
+          edit(str(p), '      fun measure => s!"({measure.renderAtom}).toNat"', '      fun measure => s!"(Vermilion.SourceMeasure.mk {measure.renderAtom})"')
+          edit(str(p), '      "decreasing_by all_goals first | omega | (simp_all; omega) | ' + "\\\n",
+               '      "decreasing_by all_goals decreasing_with first | (simp_all [Vermilion.SourceMeasure.rel]; omega) | ' + "\\\n")
+          edit(str(p), '(simp_all; exact ⟨Int.emod_lt_of_pos _ (by omega), by omega⟩) | ',
+               '(simp_all [Vermilion.SourceMeasure.rel]; constructor <;> first | omega | exact Int.emod_nonneg _ (by omega) | exact Int.emod_lt_of_pos _ (by omega)) | ')
+          edit(str(p), '(simp only [Vermilion.Seq.len, Vermilion.Seq.subrange, ',
+               '(simp only [Vermilion.SourceMeasure.rel, Vermilion.Seq.len, Vermilion.Seq.subrange, ')
+          edit(str(p), '(simp_all [Vermilion.iteP]; split_ifs <;> omega) | simp_all',
+               '(simp_all [Vermilion.SourceMeasure.rel, Vermilion.iteP]; split_ifs <;> omega) | simp_all [Vermilion.SourceMeasure.rel]')
+          edit("docs/trust.md", """  into a definition, so recursive bodies guard on their decreases
+            measures being nonnegative and return \x60default\x60 off-range — a valid
+            interpretation of Verus's *unconstrained* off-range semantics (the
+            same \x60default\x60 argument as wrong-variant accessors).""", """  into a definition, so recursive bodies guard on parameter range facts
+            and return \x60default\x60 only outside that typed domain. Integer decreases
+            measures use a kernel-checked well-founded relation at call sites:
+            the decreasing component must be nonnegative and strictly smaller.
+            Negative measures do not suppress well-typed base cases. For tuples,
+            Lean's lexicographic relation checks the selected decreasing component;
+            unsupported termination proofs fail to elaborate.""")
+          PY
           git diff --check
           git diff -- lean docs/trust.md > .vermilion/pr62-candidate/candidate.patch
           git diff --stat
@@ -65,6 +132,8 @@ jobs:
           #print axioms charClipWith_complete
           #print axioms charClip_range
           #print axioms charClip_eq_of_range
+          #print axioms SourceMeasure.wf
+          example : ¬ SourceMeasure.rel ⟨-1⟩ ⟨1⟩ := by unfold SourceMeasure.rel; decide
 
           example : Decidable (isUnicodeScalar 0xD800) := inferInstance
 
@@ -169,6 +238,30 @@ jobs:
               reveal_with_fuel(s_last, 2);
           }
           """),
+              "review62_measure_positive_recursion": ("verified", """
+          pub open spec fn s_last(lo: int, hi: int) -> int
+              decreases hi - lo,
+          {
+              if lo >= hi { hi } else { s_last(lo + 1, hi) }
+          }
+          pub proof fn positive()
+              ensures s_last(1, 3) == 3,
+          {
+              reveal_with_fuel(s_last, 4);
+          }
+          """),
+              "review62_measure_tuple": ("verified", """
+          pub open spec fn count(n: nat) -> nat
+              decreases n, -1int,
+          {
+              if n == 0 { 0 } else { count((n - 1) as nat) + 1 }
+          }
+          pub proof fn positive()
+              ensures count(2) == 2,
+          {
+              reveal_with_fuel(count, 4);
+          }
+          """),
               "review62_char_recursion": ("verified", """
           pub open spec fn recurse(c: char, n: nat) -> int
               decreases n,
@@ -270,8 +363,7 @@ jobs:
           # A red gate is evidence only in conjunction with per-case classified records.
           if len(results) != 2 * len(CASES):
               raise SystemExit("incomplete case inventory")
-          controls = {"review62_negative_measure_wrong", "review62_negative_measure_ok"}
-          if not all(r["agreement"] for r in results if r["case"] not in controls):
+          if not all(r["agreement"] for r in results):
               raise SystemExit(1)
           
           PY
