@@ -1,4 +1,4 @@
-name: PR 62 interactive clipping witness
+name: PR 62 interactive and permanent-regression qualification
 
 on:
   push:
@@ -36,12 +36,95 @@ jobs:
           fi
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
-      - name: Build original pinned toolchain
+      - name: Apply isolated candidate
+        run: |
+          set -euo pipefail
+          mkdir -p .vermilion/pr62-candidate
+          python3 scripts/review_pr62_candidate.py
+          python3 - <<'PY'
+          from pathlib import Path
+          
+          def edit(path, old, new):
+              p = Path(path)
+              s = p.read_text()
+              if s.count(old) != 1:
+                  raise RuntimeError(f"{path}: expected one patch anchor")
+              p.write_text(s.replace(old, new, 1))
+          
+          # The call-site relation was kernel-checked in run 47752973669.
+          edit("lean/Vermilion/Prelude.lean", "namespace Vermilion\n", """namespace Vermilion
+          
+          /-- Integer decrease at a recursive call: the new measure is nonnegative
+          and strictly smaller. A negative entry measure does not change a base case. -/
+          structure SourceMeasure where
+            val : Int
+          
+          def SourceMeasure.rel (new old : SourceMeasure) : Prop :=
+            0 ≤ new.val ∧ new.val < old.val
+          
+          theorem SourceMeasure.toNat_decreases {new old : SourceMeasure}
+              (h : SourceMeasure.rel new old) : new.val.toNat < old.val.toNat := by
+            unfold SourceMeasure.rel at h
+            omega
+          
+          theorem SourceMeasure.wf : WellFounded SourceMeasure.rel := by
+            refine Subrelation.wf ?_ (measure (fun m : SourceMeasure => m.val.toNat)).wf
+            intro a b h
+            exact SourceMeasure.toNat_decreases h
+          
+          instance : WellFoundedRelation SourceMeasure :=
+            ⟨SourceMeasure.rel, SourceMeasure.wf⟩
+          """)
+          p = Path("lean/Vermilion/Ir/Render.lean")
+          s = p.read_text()
+          a = s.index("  -- A recursive definition must terminate on ALL Int inputs")
+          b = s.index("      -- A \x60nat\x60 parameter", a)
+          s = s[:a] + """  -- Only the erased parameter types restrict the definition's domain.
+            -- A negative decreases measure on a well-typed base case is permitted.
+            -- The source decrease is re-established at recursive calls instead.
+            let body :=
+              if recursive && !specFn.paramRanges.isEmpty then
+                let facts := specFn.paramRanges.toList.map (fun fact => s!"({fact.renderTop})")
+          """ + s[b:]
+          s = s.replace("      -- A \x60nat\x60 parameter that is itself a measure contributes the same\n      -- fact twice (\x600 ≤ (e)\x60 / \x60(0 ≤ e)\x60); dedupe up to parentheses so\n      -- the guard stays readable.", "      -- Dedupe parameter range facts up to parentheses.")
+          p.write_text(s)
+          edit(str(p), '      fun measure => s!"({measure.renderAtom}).toNat"', '      fun measure => s!"(Vermilion.SourceMeasure.mk {measure.renderAtom})"')
+          # termination_by takes one term. Multiple measures must form a tuple.
+          edit(str(p), "    out := out ++ s!\"termination_by {String.intercalate \", \" measures}\\n\"",
+               '    let measureTerm := if measures.length == 1 then measures.head! else "(" ++ String.intercalate ", " measures ++ ")"\n'
+               '    out := out ++ s!"termination_by {measureTerm}\\n"')
+          edit(str(p), '      "decreasing_by all_goals first | omega | (simp_all; omega) | ' + "\\\n",
+               '      "decreasing_by all_goals decreasing_with first | (simp_all [Vermilion.SourceMeasure.rel]; omega) | ' + "\\\n")
+          edit(str(p), '(simp_all; exact ⟨Int.emod_lt_of_pos _ (by omega), by omega⟩) | ',
+               '(simp_all [Vermilion.SourceMeasure.rel]; constructor <;> first | omega | exact Int.emod_nonneg _ (by omega) | exact Int.emod_lt_of_pos _ (by omega)) | ')
+          edit(str(p), '(simp only [Vermilion.Seq.len, Vermilion.Seq.subrange, ',
+               '(simp only [Vermilion.SourceMeasure.rel, Vermilion.Seq.len, Vermilion.Seq.subrange, ')
+          edit(str(p), '(simp_all [Vermilion.iteP]; split_ifs <;> omega) | simp_all',
+               '(simp_all [Vermilion.SourceMeasure.rel, Vermilion.iteP]; split_ifs <;> omega) | simp_all [Vermilion.SourceMeasure.rel]')
+          edit("docs/trust.md", """  into a definition, so recursive bodies guard on their decreases
+            measures being nonnegative and return \x60default\x60 off-range — a valid
+            interpretation of Verus's *unconstrained* off-range semantics (the
+            same \x60default\x60 argument as wrong-variant accessors).""", """  into a definition, so recursive bodies guard on parameter range facts
+            and return \x60default\x60 only outside that typed domain. Integer decreases
+            measures use a kernel-checked well-founded relation at call sites:
+            the decreasing component must be nonnegative and strictly smaller.
+            Negative measures do not suppress well-typed base cases. For tuples,
+            Lean's lexicographic relation checks the selected decreasing component;
+            unsupported termination proofs fail to elaborate.""")
+          PY
+          git diff --check
+          git diff -- lean docs/trust.md > .vermilion/pr62-candidate/candidate.patch
+          git diff --stat
+      - name: Verify exact previously qualified implementation patch
+        run: |
+          set -euo pipefail
+          echo '48c98589055db6524e5fd5621edbf8d2f7578a66cf49bef973b5781ee9398c8e  .vermilion/pr62-candidate/candidate.patch' | sha256sum -c -
+      - name: Build corrected pinned toolchain
         run: |
           set -euo pipefail
           ./scripts/build.sh
           lake build vrml_gen Vermilion
-      - name: Check original automation, edited twin and manual acceptance
+      - name: Check corrected interactive proof path
         run: |
           set -euo pipefail
           repository="$PWD"
@@ -61,14 +144,6 @@ jobs:
           sys.path.insert(0, str(root / "scripts"))
           from differential_outcomes import classify_verus, classify_lean
           verus = root / ".verus-checkout/source/target-verus/release/rust_verify"
-          source_text = """// expect: fail
-          use vstd::prelude::*;
-          verus! {
-          pub proof fn wrong()
-              ensures ((0xD800int as char) as int) == ((0xD801int as char) as int),
-          {}
-          }
-          """
           proof = """  change Vermilion.charClip 0xD800 = Vermilion.charClip 0xD801
             have ha : ¬ Vermilion.isUnicodeScalar 0xD800 := by
               unfold Vermilion.isUnicodeScalar
@@ -100,81 +175,258 @@ jobs:
                                  capture_output=True, text=True, timeout=300)
               (directory / (name + ".stdout")).write_text(p.stdout)
               (directory / (name + ".stderr")).write_text(p.stderr)
-              (directory / (name + ".exit")).write_text(str(p.returncode))
+              (directory / (name + ".exit")).write_text(str(p.returncode) + "\n")
               return p
-
+          
           results = []
-          for mode in ("per-function", "per-file"):
-              out = evidence / mode
-              out.mkdir()
-              stem = "review62_interactive_" + mode.replace("-", "_")
-              work = root / "tests/differential"
-              src = work / (stem + ".rs")
-              if src.exists():
-                  raise RuntimeError("source collision")
-              src.write_text(source_text)
-              shutil.copy2(src, out / src.name)
-              oracle = run([verus, src.relative_to(root), "--crate-type=lib"], out, "oracle")
-              vo = classify_verus(oracle.returncode, oracle.stdout, oracle.stderr)
-              if vo.status != "rejected":
-                  raise RuntimeError(f"{mode}: source oracle not rejected: {vo}")
-              initial = run(["./scripts/run_example.sh", work, src.name,
-                             "--" + mode, "--expect-failure"], out, "initial")
-              if initial.returncode:
-                  raise RuntimeError(f"{mode}: baseline run did not reject as expected")
-              manifest = work / "generated" / (stem + ".json")
-              data = json.loads(manifest.read_text())
-              records = data.get("obligations", [])
-              if len(records) != 1 or data.get("refused"):
-                  raise RuntimeError(f"{mode}: unexpected obligation inventory")
-              check = run(["./target/debug/vrml_check", manifest.relative_to(root)], out, "automation")
-              if classify_lean(check.returncode, check.stdout, check.stderr).status != "rejected":
-                  raise RuntimeError(f"{mode}: expected genuine proof rejection")
-              generated = root / records[0]["lean_file"]
-              twin = Path(str(generated).replace("/generated/", "/proofs/", 1))
-              text = twin.read_text()
-              if len(re.findall(r"(?m)^  sorry$", text)) != 1:
-                  raise RuntimeError(f"{mode}: expected exactly one proof hole")
-              shutil.copy2(manifest, out / "manifest.json")
-              shutil.copy2(generated, out / "generated.lean")
-              (out / "twin-before.lean").write_text(text)
-              # No statement or metadata is changed; replace the one tactic hole.
-              updated = re.sub(r"(?m)^  sorry\n", lambda _: proof, text, count=1)
-              twin.write_text(updated)
-              (out / "twin-after.lean").write_text(updated)
-              result = run(["./target/debug/vrml_check", manifest.relative_to(root),
-                            "--twin-check"], out, "kernel")
-              if result.returncode or "declaration uses 'sorry'" in result.stdout + result.stderr:
-                  raise RuntimeError(f"{mode}: edited twin failed kernel check")
-              # Independently check the actual obligation's transitive axioms.
-              obligation_name = records[0]["name"]
-              audit = twin.with_name(twin.stem + "_review_axioms.lean")
-              audit.write_text(updated + "\n#print axioms " + obligation_name + "\n")
-              try:
-                  audit_result = run(["lake", "env", "lean", audit.relative_to(root)], out, "axioms")
-              finally:
-                  audit.unlink()
-              if audit_result.returncode or "sorryAx" in audit_result.stdout + audit_result.stderr:
-                  raise RuntimeError(f"{mode}: axiom audit failed")
-              manual = run(["./scripts/run_example.sh", work, src.name,
-                            "--" + mode, "--manual-proofs", "--lib", "DifferentialProofs"],
-                           out, "manual")
-              status = json.loads((root / ".vermilion" / (stem + "-run.json")).read_text())
-              if manual.returncode or status.get("phase") != "lean" or status.get("exit") != 0:
-                  raise RuntimeError(f"{mode}: manual acceptance not established")
-              row = {"mode": mode, "verus": vo.status, "automation": "rejected",
-                     "twin_kernel": "verified", "manual": "verified",
-                     "obligation": obligation_name}
-              results.append(row)
-              print(json.dumps(row), flush=True)
-              (evidence / "results.json").write_text(json.dumps(results, indent=2))
+          work = root / "tests/differential"
+          sources = []
+          try:
+              for mode in ("per-function", "per-file"):
+                  for negative in (True, False):
+                      label = "negative" if negative else "positive"
+                      out = evidence / mode / label
+                      out.mkdir(parents=True)
+                      stem = "review62_interactive_" + mode.replace("-", "_") + "_" + label
+                      src = work / (stem + ".rs")
+                      if src.exists():
+                          raise RuntimeError("source collision")
+                      claim = ("((0xD800int as char) as int) == ((0xD801int as char) as int)"
+                               if negative else "((65int as char) as int) == 65")
+                      src.write_text("// expect: " + ("fail" if negative else "pass") +
+                                     "\nuse vstd::prelude::*;\nverus! {\npub proof fn test_claim()\n"
+                                     "    ensures " + claim + ",\n{}\n}\n")
+                      sources.append(src)
+                      shutil.copy2(src, out / src.name)
+                      expected = "rejected" if negative else "verified"
+                      oracle = run([verus, src.relative_to(root), "--crate-type=lib"], out, "oracle")
+                      vo = classify_verus(oracle.returncode, oracle.stdout, oracle.stderr)
+                      if vo.status != expected:
+                          raise RuntimeError(f"{mode}/{label}: oracle={vo}")
+                      flags = ["--" + mode] + (["--expect-failure"] if negative else [])
+                      initial = run(["./scripts/run_example.sh", work, src.name, *flags], out, "initial")
+                      if initial.returncode:
+                          raise RuntimeError(f"{mode}/{label}: initial verification failed")
+                      manifest = work / "generated" / (stem + ".json")
+                      data = json.loads(manifest.read_text())
+                      records = data.get("obligations", [])
+                      if len(records) != 1 or data.get("refused"):
+                          raise RuntimeError(f"{mode}/{label}: unexpected obligation inventory")
+                      check = run(["./target/debug/vrml_check", manifest.relative_to(root)], out, "automation")
+                      lo = classify_lean(check.returncode, check.stdout, check.stderr)
+                      if lo.status != expected:
+                          raise RuntimeError(f"{mode}/{label}: automation={lo}")
+                      generated = root / records[0]["lean_file"]
+                      twin = Path(str(generated).replace("/generated/", "/proofs/", 1))
+                      before = twin.read_text()
+                      shutil.copy2(manifest, out / "manifest.json")
+                      shutil.copy2(generated, out / "generated.lean")
+                      (out / "twin-before.lean").write_text(before)
+                      pattern = r"(?m)^  sorry\n" if negative else r"(?m)^  vrml\n"
+                      replacement = proof if negative else (
+                          "  exact Vermilion.charClip_of_isUnicodeScalar "
+                          "(by unfold Vermilion.isUnicodeScalar; decide)\n"
+                      )
+                      updated, count = re.subn(pattern, lambda _: replacement, before)
+                      if count != 1 or re.search(r"(?m)^\s*(sorry|admit)\b", updated):
+                          raise RuntimeError(f"{mode}/{label}: unexpected proof body")
+                      twin.write_text(updated)
+                      (out / "twin-after.lean").write_text(updated)
+                      # Direct elaboration and the actual twin checker must agree.
+                      audit = twin.with_name(twin.stem + "_review_axioms.lean")
+                      audit.write_text(updated + "\n#print axioms " + records[0]["name"] + "\n")
+                      try:
+                          direct = run(["lake", "env", "lean", audit.relative_to(root)], out, "direct")
+                      finally:
+                          audit.unlink()
+                      diagnostic = direct.stdout + direct.stderr
+                      kernel = run(["./target/debug/vrml_check", manifest.relative_to(root),
+                                    "--twin-check"], out, "kernel")
+                      if negative:
+                          # A genuine type mismatch in the former proof, not a missing
+                          # import or an unrelated environment failure.
+                          if direct.returncode != 1 or "type mismatch" not in diagnostic.lower() or \
+                                  "chooseSpec" not in diagnostic or "charClip" not in diagnostic:
+                              raise RuntimeError(f"{mode}: former proof was not rejected for the expected reason:\n{diagnostic}")
+                          if kernel.returncode != 1:
+                              raise RuntimeError(f"{mode}: corrected twin checker did not reject old proof")
+                      else:
+                          if direct.returncode or kernel.returncode or "sorryAx" in diagnostic or \
+                                  "declaration uses 'sorry'" in diagnostic or \
+                                  records[0]["name"] not in diagnostic:
+                              raise RuntimeError(f"{mode}: valid interactive proof failed axiom/kernel gate:\n{diagnostic}")
+                      manual = run(["./scripts/run_example.sh", work, src.name,
+                                    "--" + mode, "--manual-proofs", "--lib", "DifferentialProofs"],
+                                   out, "manual")
+                      status_path = root / ".vermilion" / (stem + "-run.json")
+                      status = json.loads(status_path.read_text()) if status_path.exists() else {}
+                      if negative and manual.returncode == 0:
+                          raise RuntimeError(f"{mode}: false claim accepted through manual path")
+                      if not negative and (manual.returncode or status.get("phase") != "lean"
+                                           or status.get("exit") != 0 or replacement not in twin.read_text()):
+                          raise RuntimeError(f"{mode}: valid manual proof not retained and accepted")
+                      row = {"mode": mode, "case": label, "source": vo.status,
+                             "automation": lo.status, "direct_exit": direct.returncode,
+                             "twin_exit": kernel.returncode, "manual_exit": manual.returncode,
+                             "manual_status": status, "obligation": records[0]["name"]}
+                      results.append(row)
+                      print(json.dumps(row, sort_keys=True), flush=True)
+                      (evidence / "results.json").write_text(json.dumps(results, indent=2) + "\n")
+              if len(results) != 4:
+                  raise RuntimeError("incomplete interactive test matrix")
+          finally:
+              for src in sources:
+                  src.unlink(missing_ok=True)
           PY
-      - name: Preserve complete interactive witness
+      - name: Install permanent tested sources and qualify combined corpus
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import hashlib
+          import json
+          import subprocess
+
+          CASES = {
+              "review62_clip_distinct_wrong": ("rejected", """
+          pub proof fn clip_distinct_wrong()
+              ensures ((0xD800int as char) as int) == ((0xD801int as char) as int),
+          {}
+          """),
+              "review62_clip_valid_ok": ("verified", """
+          pub proof fn clip_valid_ok()
+              ensures ((65int as char) as int) == 65,
+          {}
+          """),
+              "review62_clip_constant_wrong": ("rejected", """
+          pub proof fn clip_constant_wrong()
+              ensures ((0xD800int as char) as int) == 0,
+          {}
+          """),
+              "review62_clip_range_ok": ("verified", """
+          pub proof fn clip_range_ok(x: int)
+              ensures
+                  (0 <= ((x as char) as int) && ((x as char) as int) <= 0xD7FF)
+                  || (0xE000 <= ((x as char) as int) && ((x as char) as int) <= 0x10FFFF),
+          {}
+          """),
+              "review62_guard_binder": ("verified", """
+          pub open spec fn guarded(_h: int, n: nat) -> bool
+              decreases n,
+          {
+              n == 0 || (n > 0 && _h == 0 && guarded(_h, (n - 1) as nat))
+          }
+          pub proof fn guard_base()
+              ensures guarded(0, 0),
+          {}
+          """),
+              "review62_guard_control": ("verified", """
+          pub open spec fn guarded(payload: int, n: nat) -> bool
+              decreases n,
+          {
+              n == 0 || (n > 0 && payload == 0 && guarded(payload, (n - 1) as nat))
+          }
+          pub proof fn guard_base()
+              ensures guarded(0, 0),
+          {}
+          """),
+              "review62_negative_measure_wrong": ("rejected", """
+          pub open spec fn s_last(lo: int, hi: int) -> int
+              decreases hi - lo,
+          {
+              if lo >= hi { hi } else { s_last(lo + 1, hi) }
+          }
+          pub proof fn wrong()
+              ensures s_last(5, 3) == 0,
+          {
+              reveal_with_fuel(s_last, 2);
+          }
+          """),
+              "review62_negative_measure_ok": ("verified", """
+          pub open spec fn s_last(lo: int, hi: int) -> int
+              decreases hi - lo,
+          {
+              if lo >= hi { hi } else { s_last(lo + 1, hi) }
+          }
+          pub proof fn correct()
+              ensures s_last(5, 3) == 3,
+          {
+              reveal_with_fuel(s_last, 2);
+          }
+          """),
+              "review62_measure_positive_recursion": ("verified", """
+          pub open spec fn s_last(lo: int, hi: int) -> int
+              decreases hi - lo,
+          {
+              if lo >= hi { hi } else { s_last(lo + 1, hi) }
+          }
+          pub proof fn positive()
+              ensures s_last(1, 3) == 3,
+          {
+              reveal_with_fuel(s_last, 4);
+          }
+          """),
+              "review62_measure_tuple": ("verified", """
+          pub open spec fn count(n: nat) -> nat
+              decreases n, -1int,
+          {
+              if n == 0 { 0 } else { count((n - 1) as nat) + 1 }
+          }
+          pub proof fn positive()
+              ensures count(2) == 2,
+          {
+              reveal_with_fuel(count, 4);
+          }
+          """),
+              "review62_char_recursion": ("verified", """
+          pub open spec fn recurse(c: char, n: nat) -> int
+              decreases n,
+          {
+              if n == 0 { c as int } else { recurse(c, (n - 1) as nat) }
+          }
+          pub proof fn base(c: char)
+              ensures recurse(c, 0) == c as int,
+          {}
+          """),
+          }
+          
+          corpus = Path("tests/differential")
+          evidence = Path(".vermilion/pr62-candidate")
+          assert len(list(corpus.glob("*.rs"))) == 206, "baseline corpus inventory changed"
+          assert len(CASES) == 11
+          patch = (evidence / "candidate.patch").read_bytes()
+          inventory = {}
+          for stem, (expected, body) in sorted(CASES.items()):
+              path = corpus / (stem + ".rs")
+              if path.exists():
+                  raise RuntimeError(f"source collision: {path}")
+              path.write_text("// expect: " + ("pass" if expected == "verified" else "fail")
+                              + "\nuse vstd::prelude::*;\nverus! {\n" + body + "\n}\n")
+              inventory[str(path)] = hashlib.sha256(path.read_bytes()).hexdigest()
+              diff = subprocess.run(["git", "diff", "--no-index", "--binary", "--", "/dev/null", str(path)],
+                                    capture_output=True)
+              if diff.returncode != 1 or not diff.stdout.startswith(b"diff --git "):
+                  raise RuntimeError(f"cannot generate regression patch for {path}")
+              patch += diff.stdout
+          assert len(list(corpus.glob("*.rs"))) == 217
+          (evidence / "consolidated.patch").write_bytes(patch)
+          (evidence / "regression-sha256.json").write_text(json.dumps(inventory, indent=2) + "\n")
+          PY
+          echo '37e2653966e14c6f89ea5b7e0949cd2a11d3dadf788559b50b9a09ab51769064  .vermilion/pr62-candidate/consolidated.patch' | sha256sum -c -
+          for mode in per-function per-file; do
+            rm -f .vermilion/differential-cache.json
+            python3 scripts/run_differential.py --emit-mode "$mode"
+            python3 scripts/differential_soundness.py docs/reports/generated/differential-m1-results.md tests/differential
+            cp docs/reports/generated/differential-m1-results.md ".vermilion/pr62-candidate/$mode-consolidated-report.md"
+          done
+      - name: Preserve interactive and consolidated evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: pr62-interactive-clipping-evidence
-          path: .vermilion/pr62-interactive/
+          name: pr62-interactive-and-consolidated-evidence
+          path: |
+            .vermilion/pr62-interactive/
+            .vermilion/pr62-candidate/
           include-hidden-files: true
           if-no-files-found: warn
           retention-days: 14
