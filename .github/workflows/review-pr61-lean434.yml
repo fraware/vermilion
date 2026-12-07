@@ -1,0 +1,86 @@
+name: PR 61 exact-head Lean 4.34 native qualification
+
+on:
+  push:
+    branches:
+      - review/pr61-lean434-exact-head
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: capture-lowering-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  native-regression:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Assert exact reviewed source and toolchain
+        run: |
+          set -euo pipefail
+          git merge-base --is-ancestor 694f4e9728ad52048d831fcbc6662c7451908428 HEAD
+          git diff --exit-code 694f4e9728ad52048d831fcbc6662c7451908428 HEAD -- . ':(exclude).github/workflows/review-pr61-lean434.yml'
+          test "$(cat lean-toolchain)" = leanprover/lean4:v4.34.0
+          git rev-parse HEAD 694f4e9728ad52048d831fcbc6662c7451908428
+          cat lean-toolchain
+      - name: Verify regression guard behavior
+        run: |
+          python3 -m py_compile scripts/differential_outcomes.py scripts/run_differential.py scripts/differential_soundness.py
+          python3 -m unittest discover -s tests -p test_differential_outcomes.py -v
+      - name: Install native toolchain prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld libc++-dev libc++abi-dev libgmp-dev \
+            cmake ninja-build pkg-config libssl-dev curl unzip zstd git
+          if ! command -v elan >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -fsSL \
+              https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | \
+              sh -s -- -y --default-toolchain none
+          fi
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: Build pinned Verus, Rust, and Lean toolchain
+        run: |
+          export PATH="$HOME/.cargo/bin:$HOME/.elan/bin:$PATH"
+          ./scripts/build.sh
+      - name: Rendering hygiene contract (Lean unit checks + end-to-end)
+        run: |
+          export PATH="$HOME/.cargo/bin:$HOME/.elan/bin:$PATH"
+          ./scripts/test_render_hygiene.sh
+      - name: Run binder lowering unit tests
+        run: |
+          export PATH="$HOME/.cargo/bin:$HOME/.elan/bin:$PATH"
+          repository="$PWD"
+          source scripts/verus_env.sh
+          (cd crates/vermilion_direct && rustup run "$verus_toolchain" cargo test)
+      - name: Validate every differential case in both emission modes
+        run: |
+          export PATH="$HOME/.cargo/bin:$HOME/.elan/bin:$PATH"
+          mkdir -p .vermilion/capture-evidence
+          for mode in per-function per-file; do
+            rm -f .vermilion/differential-cache.json
+            python3 scripts/run_differential.py --emit-mode "$mode"
+            python3 scripts/differential_soundness.py \
+              docs/reports/generated/differential-m1-results.md tests/differential
+            cp docs/reports/generated/differential-m1-results.md \
+              ".vermilion/capture-evidence/${mode}-report.md"
+            tar -czf ".vermilion/capture-evidence/${mode}-goals.tar.gz" \
+              -C tests/differential generated
+          done
+          (cd .vermilion/capture-evidence &&
+            sha256sum *.md *.tar.gz > SHA256SUMS)
+      - name: Preserve emitted Lean evidence independently for both modes
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: pr61-exact-head-native-evidence
+          path: .vermilion/capture-evidence/
+          if-no-files-found: warn
+          retention-days: 14
