@@ -1,0 +1,123 @@
+name: PR 62 single integer measure contract
+
+on:
+  push:
+    branches:
+      - review/pr62-charclip-exact-head
+    paths:
+      - '.github/workflows/review-pr62-termination.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  termination:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Check exact unmodified implementation
+        run: |
+          set -euo pipefail
+          git merge-base --is-ancestor 6cc4da9235b388070da6ee410d63c2c796bb429a HEAD
+          git diff --exit-code 6cc4da9235b388070da6ee410d63c2c796bb429a HEAD -- lean crates lakefile.lean lake-manifest.json lean-toolchain
+          test "$(cat lean-toolchain)" = leanprover/lean4:v4.35.0
+      - name: Install dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y zstd curl git clang lld libgmp-dev
+          if ! command -v elan >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+          fi
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: Validate a strict single-integer call-site relation
+        run: |
+          set -euo pipefail
+          lake exe cache get
+          cat > Pr62TerminationReview.lean <<'LEAN'
+          import Mathlib
+          set_option warningAsError true
+
+          namespace Pr62TerminationReview
+
+          /-- Only recursive call sites, not the whole function domain, are restricted. -/
+          structure SourceMeasure where
+            val : Int
+
+          def SourceMeasure.rel (new old : SourceMeasure) : Prop :=
+            0 ≤ new.val ∧ new.val < old.val
+
+          theorem SourceMeasure.toNat_decreases {new old : SourceMeasure}
+              (h : SourceMeasure.rel new old) : new.val.toNat < old.val.toNat := by
+            unfold SourceMeasure.rel at h
+            omega
+
+          theorem SourceMeasure.wf : WellFounded SourceMeasure.rel := by
+            apply Subrelation.wf (r := SourceMeasure.rel)
+              (s := (measure (fun m : SourceMeasure => m.val.toNat)).rel)
+            · intro a b h
+              exact SourceMeasure.toNat_decreases h
+            · exact (measure (fun m : SourceMeasure => m.val.toNat)).wf
+
+          instance : WellFoundedRelation SourceMeasure :=
+            ⟨SourceMeasure.rel, SourceMeasure.wf⟩
+
+          def sLast (lo hi : Int) : Int :=
+            if lo ≥ hi then hi else sLast (lo + 1) hi
+          termination_by SourceMeasure.mk (hi - lo)
+          decreasing_by
+            change 0 ≤ hi - (lo + 1) ∧ hi - (lo + 1) < hi - lo
+            omega
+
+          theorem base_case (lo hi : Int) (h : lo ≥ hi) : sLast lo hi = hi := by
+            rw [sLast]
+            simp [h]
+
+          theorem reproducer_correct : sLast 5 3 = 3 :=
+            base_case 5 3 (by decide)
+
+          theorem reproducer_false : sLast 5 3 ≠ 0 := by
+            rw [reproducer_correct]
+            decide
+
+          theorem positive_recursion : sLast 1 3 = 3 := by
+            rw [sLast]
+            simp only [show ¬ (1 : Int) ≥ 3 by decide, if_false]
+            rw [sLast]
+            simp only [show ¬ (1 + 1 : Int) ≥ 3 by decide, if_false]
+            exact base_case _ _ (by decide)
+
+          -- A clamped Nat measure alone accepts this transition; the stronger
+          -- relation rejects it. This is a distinction between the relations,
+          -- not a claim about every source termination mode.
+          theorem clamp_weaker :
+              (-1 : Int).toNat < (1 : Int).toNat ∧
+              ¬ SourceMeasure.rel ⟨-1⟩ ⟨1⟩ := by
+            unfold SourceMeasure.rel
+            decide
+
+          #print axioms SourceMeasure.wf
+          #print axioms reproducer_correct
+          #print axioms reproducer_false
+          #print axioms positive_recursion
+          #print axioms clamp_weaker
+
+          end Pr62TerminationReview
+          LEAN
+          lake env lean Pr62TerminationReview.lean 2>&1 | tee termination-review.log
+          if grep -E 'sorryAx|declaration uses .sorry.' termination-review.log; then exit 1; fi
+      - name: Preserve termination proof and logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: pr62-single-measure-contract
+          path: |
+            Pr62TerminationReview.lean
+            termination-review.log
+          if-no-files-found: warn
+          retention-days: 14
