@@ -1,0 +1,180 @@
+name: PR 62 interactive clipping witness
+
+on:
+  push:
+    branches:
+      - review/pr62-charclip-exact-head
+    paths:
+      - '.github/workflows/review-pr62-interactive.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  interactive:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Assert original implementation
+        run: |
+          set -euo pipefail
+          git merge-base --is-ancestor 6cc4da9235b388070da6ee410d63c2c796bb429a HEAD
+          git diff --exit-code 6cc4da9235b388070da6ee410d63c2c796bb429a HEAD -- lean crates lakefile.lean lake-manifest.json lean-toolchain scripts/run_example.sh
+          test "$(cat lean-toolchain)" = leanprover/lean4:v4.35.0
+      - name: Install native dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y clang lld libc++-dev libc++abi-dev libgmp-dev cmake ninja-build pkg-config libssl-dev curl unzip zstd git
+          if ! command -v elan >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+          fi
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: Build original pinned toolchain
+        run: |
+          set -euo pipefail
+          ./scripts/build.sh
+          lake build vrml_gen Vermilion
+      - name: Check original automation, edited twin and manual acceptance
+        run: |
+          set -euo pipefail
+          repository="$PWD"
+          source scripts/verus_env.sh
+          mkdir -p .vermilion/pr62-interactive
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          import re
+          import shutil
+          import subprocess
+          import sys
+
+          root = Path.cwd()
+          evidence = root / ".vermilion/pr62-interactive"
+          sys.path.insert(0, str(root / "scripts"))
+          from differential_outcomes import classify_verus, classify_lean
+          verus = root / ".verus-checkout/source/target-verus/release/rust_verify"
+          source_text = """// expect: fail
+          use vstd::prelude::*;
+          verus! {
+          pub proof fn wrong()
+              ensures ((0xD800int as char) as int) == ((0xD801int as char) as int),
+          {}
+          }
+          """
+          proof = """  change Vermilion.charClip 0xD800 = Vermilion.charClip 0xD801
+            have ha : ¬ Vermilion.isUnicodeScalar 0xD800 := by
+              unfold Vermilion.isUnicodeScalar
+              decide
+            have hb : ¬ Vermilion.isUnicodeScalar 0xD801 := by
+              unfold Vermilion.isUnicodeScalar
+              decide
+            have hp :
+                (fun y : Int => Vermilion.isUnicodeScalar y ∧
+                  (Vermilion.isUnicodeScalar 0xD800 → y = 0xD800)) =
+                (fun y : Int => Vermilion.isUnicodeScalar y ∧
+                  (Vermilion.isUnicodeScalar 0xD801 → y = 0xD801)) := by
+              funext y
+              apply propext
+              constructor
+              · intro h
+                exact ⟨h.1, fun hs => (hb hs).elim⟩
+              · intro h
+                exact ⟨h.1, fun hs => (ha hs).elim⟩
+            unfold Vermilion.charClip
+            exact congrArg (fun p : Int → Prop => Vermilion.chooseSpec p) hp
+          """
+          # Align every tactic at the same indentation as the original hole.
+          proof = "\n".join(line[2:] if i and line.startswith("  ") else line
+                            for i, line in enumerate(proof.splitlines())) + "\n"
+
+          def run(args, directory, name):
+              p = subprocess.run([str(x) for x in args], cwd=root, env=os.environ,
+                                 capture_output=True, text=True, timeout=300)
+              (directory / (name + ".stdout")).write_text(p.stdout)
+              (directory / (name + ".stderr")).write_text(p.stderr)
+              (directory / (name + ".exit")).write_text(str(p.returncode))
+              return p
+
+          results = []
+          for mode in ("per-function", "per-file"):
+              out = evidence / mode
+              out.mkdir()
+              stem = "review62_interactive_" + mode.replace("-", "_")
+              work = root / "tests/differential"
+              src = work / (stem + ".rs")
+              if src.exists():
+                  raise RuntimeError("source collision")
+              src.write_text(source_text)
+              shutil.copy2(src, out / src.name)
+              oracle = run([verus, src.relative_to(root), "--crate-type=lib"], out, "oracle")
+              vo = classify_verus(oracle.returncode, oracle.stdout, oracle.stderr)
+              if vo.status != "rejected":
+                  raise RuntimeError(f"{mode}: source oracle not rejected: {vo}")
+              initial = run(["./scripts/run_example.sh", work, src.name,
+                             "--" + mode, "--expect-failure"], out, "initial")
+              if initial.returncode:
+                  raise RuntimeError(f"{mode}: baseline run did not reject as expected")
+              manifest = work / "generated" / (stem + ".json")
+              data = json.loads(manifest.read_text())
+              records = data.get("obligations", [])
+              if len(records) != 1 or data.get("refused"):
+                  raise RuntimeError(f"{mode}: unexpected obligation inventory")
+              check = run(["./target/debug/vrml_check", manifest.relative_to(root)], out, "automation")
+              if classify_lean(check.returncode, check.stdout, check.stderr).status != "rejected":
+                  raise RuntimeError(f"{mode}: expected genuine proof rejection")
+              generated = root / records[0]["lean_file"]
+              twin = Path(str(generated).replace("/generated/", "/proofs/", 1))
+              text = twin.read_text()
+              if len(re.findall(r"(?m)^  sorry$", text)) != 1:
+                  raise RuntimeError(f"{mode}: expected exactly one proof hole")
+              shutil.copy2(manifest, out / "manifest.json")
+              shutil.copy2(generated, out / "generated.lean")
+              (out / "twin-before.lean").write_text(text)
+              # No statement or metadata is changed; replace the one tactic hole.
+              updated = re.sub(r"(?m)^  sorry\n", lambda _: proof, text, count=1)
+              twin.write_text(updated)
+              (out / "twin-after.lean").write_text(updated)
+              result = run(["./target/debug/vrml_check", manifest.relative_to(root),
+                            "--twin-check"], out, "kernel")
+              if result.returncode or "declaration uses 'sorry'" in result.stdout + result.stderr:
+                  raise RuntimeError(f"{mode}: edited twin failed kernel check")
+              # Independently check the actual obligation's transitive axioms.
+              obligation_name = records[0]["name"]
+              audit = twin.with_name(twin.stem + "_review_axioms.lean")
+              audit.write_text(updated + "\n#print axioms " + obligation_name + "\n")
+              try:
+                  audit_result = run(["lake", "env", "lean", audit.relative_to(root)], out, "axioms")
+              finally:
+                  audit.unlink()
+              if audit_result.returncode or "sorryAx" in audit_result.stdout + audit_result.stderr:
+                  raise RuntimeError(f"{mode}: axiom audit failed")
+              manual = run(["./scripts/run_example.sh", work, src.name,
+                            "--" + mode, "--manual-proofs", "--lib", "DifferentialProofs"],
+                           out, "manual")
+              status = json.loads((root / ".vermilion" / (stem + "-run.json")).read_text())
+              if manual.returncode or status.get("phase") != "lean" or status.get("exit") != 0:
+                  raise RuntimeError(f"{mode}: manual acceptance not established")
+              row = {"mode": mode, "verus": vo.status, "automation": "rejected",
+                     "twin_kernel": "verified", "manual": "verified",
+                     "obligation": obligation_name}
+              results.append(row)
+              print(json.dumps(row), flush=True)
+              (evidence / "results.json").write_text(json.dumps(results, indent=2))
+          PY
+      - name: Preserve complete interactive witness
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: pr62-interactive-clipping-evidence
+          path: .vermilion/pr62-interactive/
+          include-hidden-files: true
+          if-no-files-found: warn
+          retention-days: 14
