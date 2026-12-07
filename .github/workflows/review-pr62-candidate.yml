@@ -92,7 +92,7 @@ jobs:
           p.write_text(s)
           edit(str(p), '      fun measure => s!"({measure.renderAtom}).toNat"', '      fun measure => s!"(Vermilion.SourceMeasure.mk {measure.renderAtom})"')
           # termination_by takes one term. Multiple measures must form a tuple.
-          edit(str(p), '    out := out ++ s!"termination_by {String.intercalate \\", \\" measures}\\n"',
+          edit(str(p), "    out := out ++ s!\"termination_by {String.intercalate \", \" measures}\\n\"",
                '    let measureTerm := if measures.length == 1 then measures.head! else "(" ++ String.intercalate ", " measures ++ ")"\n'
                '    out := out ++ s!"termination_by {measureTerm}\\n"')
           edit(str(p), '      "decreasing_by all_goals first | omega | (simp_all; omega) | ' + "\\\n",
