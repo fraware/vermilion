@@ -1,4 +1,4 @@
-name: PR 62 interactive and permanent-regression qualification
+name: PR 62 merged-state and manual-status qualification
 
 on:
   push:
@@ -26,6 +26,27 @@ jobs:
           git merge-base --is-ancestor 6cc4da9235b388070da6ee410d63c2c796bb429a HEAD
           git diff --exit-code 6cc4da9235b388070da6ee410d63c2c796bb429a HEAD -- lean crates lakefile.lean lake-manifest.json lean-toolchain scripts/run_example.sh
           test "$(cat lean-toolchain)" = leanprover/lean4:v4.35.0
+      - name: Integrate exact current upstream main in the runner
+        run: |
+          set -euo pipefail
+          mkdir -p .vermilion/capture-evidence
+          upstream=7c83bbca96940538eb282a67ca923893e5aa0e06
+          base=8c3fa7412796ed0133684f2503ed5a7d1597a2f3
+          pr=6cc4da9235b388070da6ee410d63c2c796bb429a
+          git fetch --no-tags https://github.com/ilyasergey/vermilion.git "$upstream"
+          test "$(git rev-parse FETCH_HEAD)" = "$upstream"
+          test "$(git merge-base "$pr" "$upstream")" = "$base"
+          test "$(git rev-list --count "$base..$upstream")" = 1
+          git -c user.name="Vermilion review runner" -c user.email="review@localhost" merge --no-commit --no-ff "$upstream"
+          git diff --cached --name-status | tee .vermilion/capture-evidence/merged-files.txt
+          printf '%s\n' 'case-studies/sorting/proofs/multiset/sorted_by_leq.lean' 'docs/issues/per-function-checking-performance-follow-ups.md' | sort > .vermilion/capture-evidence/expected-files.txt
+          git diff --cached --name-only | sort | diff - .vermilion/capture-evidence/expected-files.txt
+          git diff --cached --exit-code "$upstream" -- case-studies/sorting/proofs/multiset/sorted_by_leq.lean docs/issues/per-function-checking-performance-follow-ups.md
+          git diff --exit-code
+          test "$(cat lean-toolchain)" = leanprover/lean4:v4.35.0
+          git write-tree | tee .vermilion/capture-evidence/merged-tree.txt
+          git diff --cached --binary > .vermilion/capture-evidence/upstream-integration.patch
+          printf '%s\n' "pr=$pr" "upstream=$upstream" "base=$base" > .vermilion/capture-evidence/revisions.txt
       - name: Install native dependencies
         run: |
           set -euo pipefail
@@ -119,6 +140,51 @@ jobs:
         run: |
           set -euo pipefail
           echo '48c98589055db6524e5fd5621edbf8d2f7578a66cf49bef973b5781ee9398c8e  .vermilion/pr62-candidate/candidate.patch' | sha256sum -c -
+      - name: Apply isolated manual-status correction and clarify trust documentation
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          def edit(path, old, new):
+              p = Path(path)
+              s = p.read_text()
+              if s.count(old) != 1:
+                  raise RuntimeError(f"{path}: expected exactly one anchor")
+              p.write_text(s.replace(old, new, 1))
+
+          path = "scripts/run_example.sh"
+          edit(path, '# phase "lean" carries vrml_check\'s verdict.',
+               '# phase "lean" normally carries vrml_check\'s verdict. For an ordinary\n'
+               '# single-manifest manual run with a library, it carries the final driver\n'
+               '# verdict, including reconciliation and the kernel check of the proofs twin.')
+          edit(path, '# Fast path — when a complete, up-to-date proofs twin exists',
+               '''# For ordinary manual verification the twin is the final arbiter. Do
+          # not publish the generated check as the final status before sync and
+          # kernel checking finish. Preserve expected-failure/partial semantics.
+          manual_final_status=0
+          if [[ -n "$lib" && "$manual_proofs" -eq 1 && "$expect_failure" -eq 0 \\
+             && "$expect_partial" -eq 0 && "$expect_unsupported" -eq 0 ]]; then
+            manual_final_status=1
+            # Do not leave a previous successful record available during this check.
+            rm -f "$run_status_file"
+            trap 'rc=$?; trap - EXIT; write_run_status lean "$rc" || exit 2; echo >&2; exit "$rc"' EXIT
+          fi
+
+          # Fast path — when a complete, up-to-date proofs twin exists''')
+          edit(path, '    write_run_status lean 0\n    echo >&2',
+               '    if [[ "$manual_final_status" -eq 0 ]]; then write_run_status lean 0; fi\n    echo >&2')
+          edit(path, 'write_run_status lean "$check_status"\nstatus_clear',
+               'if [[ "$manual_final_status" -eq 0 ]]; then write_run_status lean "$check_status"; fi\nstatus_clear')
+          edit("docs/trust.md",
+               "  exactly those facts, and no particular value for a non-scalar, are provable.",
+               "  the range and identity facts and rejection of the tested fixed-value claim\n"
+               "  for an invalid input. These regressions do not establish completeness\n"
+               "  of the full translation or automated proof search.")
+          PY
+          bash -n scripts/run_example.sh
+          git diff --check
+          git diff -- scripts/run_example.sh > .vermilion/pr62-candidate/manual-status.patch
+          git diff -- docs/trust.md lean > .vermilion/pr62-candidate/updated-candidate.patch
       - name: Build corrected pinned toolchain
         run: |
           set -euo pipefail
@@ -278,6 +344,9 @@ jobs:
                                    out, "manual")
                       status_path = root / ".vermilion" / (stem + "-run.json")
                       status = json.loads(status_path.read_text()) if status_path.exists() else {}
+                      if (status.get("phase") != "lean" or status.get("exit") != manual.returncode
+                              or status.get("source") != str(src.relative_to(root))):
+                          raise RuntimeError(f"{mode}/{label}: final run status mismatch: {status}")
                       if negative:
                           manual_diagnostic = manual.stdout + manual.stderr
                           if (manual.returncode != 1 or "twin check failed" not in manual_diagnostic.lower()
@@ -302,6 +371,62 @@ jobs:
               for src in sources:
                   src.unlink(missing_ok=True)
           PY
+      - name: Revalidate the affected sorting proof and audit its axioms
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.cargo/bin:$HOME/.elan/bin:$PATH"
+          evidence=.vermilion/pr62-candidate
+          ./case-studies/sorting/run.sh --per-function 2>&1 | tee "$evidence/sorting-run.log"
+          manifest=case-studies/sorting/generated/multiset.json
+          ./target/debug/vrml_sync "$manifest" --probe 2>&1 | tee "$evidence/sorting-probe.log"
+          ./target/debug/vrml_check "$manifest" --twin-check 2>&1 | tee "$evidence/sorting-kernel.log"
+          git diff --exit-code -- case-studies/sorting/proofs
+          cp "$manifest" "$evidence/sorting-manifest.json"
+          lake build CaseSorting 2>&1 | tee "$evidence/sorting-library.log"
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          import re
+          manifest = Path("case-studies/sorting/generated/multiset.json")
+          data = json.loads(manifest.read_text())
+          records = data.get("obligations", [])
+          if len(records) != 16 or data.get("refused"):
+              raise RuntimeError(f"unexpected sorting obligation inventory: {len(records)}")
+          modules = set()
+          names = set()
+          for record in records:
+              p = Path(record["lean_file"])
+              twin = Path(str(p).replace("/generated/", "/proofs/", 1))
+              source = twin.read_text()
+              name, digest = record["name"], record["statement_hash"]
+              if name in names or f"-- vrml:begin {name} {digest}" not in source:
+                  raise RuntimeError(f"missing or duplicate obligation: {name}")
+              if re.search(r"(?m)^\s*(sorry|admit)\b", source):
+                  raise RuntimeError(f"proof hole in {twin}")
+              names.add(name)
+              modules.add(".".join(twin.relative_to("case-studies/sorting/proofs").with_suffix("").parts))
+          path = Path(".vermilion/pr62-candidate/SortingAxiomReview.lean")
+          path.write_text("\n".join([*(f"import {m}" for m in sorted(modules)),
+                                     *(f"#print axioms {n}" for n in sorted(names))]) + "\n")
+          Path(".vermilion/pr62-candidate/sorting-obligations.json").write_text(json.dumps(sorted(names)))
+          PY
+          lake env lean "$evidence/SortingAxiomReview.lean" 2>&1 | tee "$evidence/sorting-axioms.log"
+          python3 - <<'PY'
+          from pathlib import Path
+          import json
+          import re
+          evidence = Path(".vermilion/pr62-candidate")
+          names = json.loads((evidence / "sorting-obligations.json").read_text())
+          log = (evidence / "sorting-axioms.log").read_text()
+          for name in names:
+              if not re.search(r"(?m)^'" + re.escape(name) + r"' (?:depends on axioms:|does not depend on any axioms)", log):
+                  raise RuntimeError(f"missing axiom report for {name}")
+          for path in [evidence / "sorting-axioms.log", evidence / "sorting-kernel.log", evidence / "sorting-library.log"]:
+              if re.search(r"sorryAx|declaration uses ['\x60]sorry['\x60]", path.read_text()):
+                  raise RuntimeError(f"untrusted proof hole in {path}")
+          print(f"Audited {len(names)} sorting obligations")
+          PY
+          git diff --exit-code -- case-studies/sorting/proofs
       - name: Install permanent tested sources and qualify combined corpus
         run: |
           set -euo pipefail
@@ -437,6 +562,16 @@ jobs:
           (evidence / "regression-sha256.json").write_text(json.dumps(inventory, indent=2) + "\n")
           PY
           echo '37e2653966e14c6f89ea5b7e0949cd2a11d3dadf788559b50b9a09ab51769064  .vermilion/pr62-candidate/consolidated.patch' | sha256sum -c -
+          git diff --binary -- lean docs/trust.md scripts/run_example.sh > .vermilion/pr62-candidate/final-consolidated.patch
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path(".vermilion/pr62-candidate/consolidated.patch").read_bytes()
+          marker = b"diff --git a/tests/differential/"
+          i = p.index(marker)
+          out = Path(".vermilion/pr62-candidate/final-consolidated.patch")
+          out.write_bytes(out.read_bytes() + p[i:])
+          PY
+          sha256sum .vermilion/pr62-candidate/final-consolidated.patch
           for mode in per-function per-file; do
             rm -f .vermilion/differential-cache.json
             python3 scripts/run_differential.py --emit-mode "$mode"
@@ -447,10 +582,11 @@ jobs:
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: pr62-interactive-and-consolidated-evidence
+          name: pr62-merged-state-and-manual-status-evidence
           path: |
             .vermilion/pr62-interactive/
             .vermilion/pr62-candidate/
+            .vermilion/capture-evidence/
           include-hidden-files: true
           if-no-files-found: warn
           retention-days: 14
